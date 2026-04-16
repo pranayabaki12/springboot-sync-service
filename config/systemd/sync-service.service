@@ -1,0 +1,48 @@
+[Unit]
+Description=Sync Service Spring Boot Application
+Documentation=https://company.com/docs/sync-service
+After=network.target mongod.service
+
+[Service]
+Type=simple
+User=app
+Group=app
+WorkingDirectory=/opt/sync-service
+
+# Environment file with SPRING_PROFILES_ACTIVE and other settings
+EnvironmentFile=/etc/default/sync-service
+
+# Main JAR file (symlink to current release)
+ExecStart=/usr/bin/java \
+    ${JAVA_OPTS} \
+    -Dspring.profiles.active=${SPRING_PROFILES_ACTIVE} \
+    -Dlogging.file.path=${LOG_PATH} \
+    -jar /opt/sync-service/current
+
+# Graceful shutdown
+ExecStop=/bin/kill -SIGTERM $MAINPID
+TimeoutStopSec=30
+KillMode=mixed
+
+# Restart policy
+Restart=on-failure
+RestartSec=10
+StartLimitInterval=200
+StartLimitBurst=5
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/sync-service/logs /tmp
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Logging
+StandardOutput=append:/opt/sync-service/logs/stdout.log
+StandardError=append:/opt/sync-service/logs/stderr.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,57 @@
+# ==============================================
+# sync-service - QA Environment Configuration
+# ==============================================
+# Activated with: SPRING_PROFILES_ACTIVE=qa
+# ==============================================
+
+spring:
+  config:
+    activate:
+      on-profile: qa
+  
+  # MongoDB Configuration - QA
+  data:
+    mongodb:
+      # URI loaded from environment variable or GCP Secret Manager
+      uri: ${MONGODB_URI:mongodb://localhost:27017/syncservice_qa}
+      database: syncservice_qa
+      auto-index-creation: true
+
+# Server Configuration
+server:
+  port: 8080
+
+# Logging - More verbose for QA
+logging:
+  level:
+    root: INFO
+    com.company.syncservice: DEBUG
+    org.springframework.data.mongodb: DEBUG
+  file:
+    name: ${LOG_PATH:/opt/sync-service/logs}/sync-service-qa.log
+    max-size: 50MB
+    max-history: 7
+
+# Actuator - Full access in QA
+management:
+  endpoints:
+    web:
+      exposure:
+        include: "*"
+  endpoint:
+    health:
+      show-details: always
+      show-components: always
+
+# Custom Application Properties
+app:
+  environment: qa
+  sync:
+    batch-size: 100
+    timeout-seconds: 30
+    retry-attempts: 3
+  
+  # Feature flags
+  features:
+    new-sync-algorithm: true
+    detailed-logging: true

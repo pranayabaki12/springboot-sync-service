@@ -1,0 +1,79 @@
+# ==============================================
+# sync-service - Production Environment Configuration
+# ==============================================
+# Activated with: SPRING_PROFILES_ACTIVE=prod
+# ==============================================
+# IMPORTANT: All sensitive values must be loaded from:
+#   - Environment variables
+#   - GCP Secret Manager
+#   - Vault
+# NEVER commit actual secrets to this file!
+# ==============================================
+
+spring:
+  config:
+    activate:
+      on-profile: prod
+  
+  # MongoDB Configuration - Production
+  data:
+    mongodb:
+      # URI MUST be loaded from GCP Secret Manager
+      uri: ${MONGODB_URI}
+      database: syncservice_prod
+      auto-index-creation: false  # Managed via migrations only
+      
+      # Connection pool settings
+      # These are set via URI parameters, example:
+      # mongodb://host:port/db?maxPoolSize=100&minPoolSize=10&maxIdleTimeMS=60000
+
+# Server Configuration
+server:
+  port: 8080
+  # Production hardening
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+
+# Logging - Production settings
+logging:
+  level:
+    root: WARN
+    com.company.syncservice: INFO
+    org.springframework: WARN
+    org.mongodb: ERROR
+  file:
+    name: ${LOG_PATH:/opt/sync-service/logs}/sync-service-prod.log
+    max-size: 200MB
+    max-history: 30
+  # JSON logging for production (easier to parse)
+  pattern:
+    file: '{"timestamp":"%d{yyyy-MM-dd HH:mm:ss.SSS}","level":"%level","thread":"%thread","logger":"%logger","message":"%msg"}%n'
+
+# Actuator - Restricted access in production
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: never
+      show-components: never
+      # Only show UP/DOWN in prod
+  # Require authentication for actuator in prod
+  # security settings should be configured separately
+
+# Custom Application Properties
+app:
+  environment: prod
+  sync:
+    batch-size: 1000
+    timeout-seconds: 120
+    retry-attempts: 5
+  
+  # Feature flags - Only stable features
+  features:
+    new-sync-algorithm: true
+    detailed-logging: false

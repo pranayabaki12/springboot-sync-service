@@ -1,0 +1,23 @@
+# Test configuration
+spring:
+  data:
+    mongodb:
+      # Uses embedded MongoDB for tests
+      uri: mongodb://localhost:27017/syncservice_test
+      database: syncservice_test
+
+app:
+  environment: test
+  sync:
+    batch-size: 10
+    timeout-seconds: 5
+    retry-attempts: 1
+  features:
+    new-sync-algorithm: true
+    detailed-logging: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: "*"

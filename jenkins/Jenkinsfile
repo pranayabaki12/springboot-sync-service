@@ -1,0 +1,664 @@
+/**
+ * Jenkins Declarative Pipeline for sync-service
+ * 
+ * Branch Behavior:
+ * - PR builds: Build + Test only (no deployment)
+ * - qa branch: Auto-deploy to QA environment
+ * - staging branch: Auto-deploy to Staging environment
+ * - main branch: Deploy to Production (requires manual approval)
+ */
+
+pipeline {
+    agent any
+    
+    tools {
+        maven 'Maven-3.9'
+        jdk 'JDK-17'
+    }
+    
+    environment {
+        SERVICE_NAME = 'sync-service'
+        ARTIFACT_NAME = "${SERVICE_NAME}-${BUILD_NUMBER}.jar"
+        
+        // GCP VM IPs (from Jenkins credentials)
+        QA_SERVER = credentials('qa-server-ip')
+        STAGING_SERVER = credentials('staging-server-ip')
+        PROD_SERVER_BLUE = credentials('prod-server-blue-ip')
+        PROD_SERVER_GREEN = credentials('prod-server-green-ip')
+        
+        // SSH credentials
+        DEPLOY_USER = 'deploy'
+        SSH_KEY = credentials('gcp-ssh-key')
+        
+        // SonarQube
+        SONAR_HOST = credentials('sonarqube-url')
+        SONAR_TOKEN = credentials('sonarqube-token')
+        
+        // Artifact storage
+        NEXUS_URL = credentials('nexus-url')
+        NEXUS_CREDENTIALS = credentials('nexus-credentials')
+        
+        // Determine if this is a PR build
+        IS_PR_BUILD = "${env.CHANGE_ID != null}"
+    }
+    
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 60, unit: 'MINUTES')
+        timestamps()
+        disableConcurrentBuilds()
+    }
+    
+    parameters {
+        choice(
+            name: 'DEPLOY_ACTION',
+            choices: ['deploy', 'rollback'],
+            description: 'Choose deploy for normal deployment or rollback to revert'
+        )
+        string(
+            name: 'ROLLBACK_VERSION',
+            defaultValue: '',
+            description: 'Version to rollback to (e.g., 123). Leave empty for latest previous.'
+        )
+    }
+    
+    stages {
+        
+        //=====================================================
+        // STAGE 1: CHECKOUT
+        //=====================================================
+        stage('Checkout') {
+            steps {
+                echo "=== Checkout Stage ==="
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+                    env.GIT_COMMIT_MSG = sh(script: "git log -1 --pretty=%B", returnStdout: true).trim()
+                    env.VERSION = readMavenPom().getVersion()
+                }
+                echo "Branch: ${env.BRANCH_NAME}"
+                echo "Commit: ${env.GIT_COMMIT_SHORT}"
+                echo "Version: ${env.VERSION}"
+            }
+        }
+        
+        //=====================================================
+        // STAGE 2: BUILD
+        //=====================================================
+        stage('Build') {
+            steps {
+                echo "=== Build Stage ==="
+                sh '''
+                    mvn clean compile -DskipTests \
+                        -Dmaven.repo.local=.m2/repository
+                '''
+            }
+        }
+        
+        //=====================================================
+        // STAGE 3: UNIT TESTS
+        //=====================================================
+        stage('Unit Tests') {
+            steps {
+                echo "=== Unit Tests Stage ==="
+                sh '''
+                    mvn test \
+                        -Dmaven.repo.local=.m2/repository
+                '''
+            }
+            post {
+                always {
+                    junit testResults: '**/target/surefire-reports/*.xml', allowEmptyResults: true
+                    publishHTML(target: [
+                        allowMissing: true,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'target/site/jacoco',
+                        reportFiles: 'index.html',
+                        reportName: 'Code Coverage Report'
+                    ])
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 4: CODE QUALITY (SonarQube)
+        //=====================================================
+        stage('Code Quality') {
+            when {
+                anyOf {
+                    branch 'qa'
+                    branch 'staging'
+                    branch 'main'
+                }
+            }
+            steps {
+                echo "=== SonarQube Analysis ==="
+                withSonarQubeEnv('SonarQube') {
+                    sh '''
+                        mvn sonar:sonar \
+                            -Dsonar.projectKey=${SERVICE_NAME} \
+                            -Dsonar.projectName=${SERVICE_NAME} \
+                            -Dsonar.host.url=${SONAR_HOST} \
+                            -Dsonar.login=${SONAR_TOKEN} \
+                            -Dmaven.repo.local=.m2/repository
+                    '''
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 5: QUALITY GATE
+        //=====================================================
+        stage('Quality Gate') {
+            when {
+                anyOf {
+                    branch 'qa'
+                    branch 'staging'
+                    branch 'main'
+                }
+            }
+            steps {
+                echo "=== Waiting for Quality Gate ==="
+                timeout(time: 10, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 6: PACKAGE
+        //=====================================================
+        stage('Package') {
+            when {
+                anyOf {
+                    branch 'qa'
+                    branch 'staging'
+                    branch 'main'
+                }
+            }
+            steps {
+                echo "=== Package Stage ==="
+                sh '''
+                    mvn package -DskipTests \
+                        -Dmaven.repo.local=.m2/repository
+                '''
+                // Rename artifact with build number for versioning
+                sh """
+                    cp target/${SERVICE_NAME}-*.jar target/${ARTIFACT_NAME}
+                """
+            }
+            post {
+                success {
+                    archiveArtifacts artifacts: "target/${ARTIFACT_NAME}", fingerprint: true
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 7: UPLOAD TO NEXUS
+        //=====================================================
+        stage('Upload Artifact') {
+            when {
+                anyOf {
+                    branch 'qa'
+                    branch 'staging'
+                    branch 'main'
+                }
+            }
+            steps {
+                echo "=== Upload to Nexus ==="
+                script {
+                    def snapshot = env.BRANCH_NAME == 'main' ? '' : '-SNAPSHOT'
+                    sh """
+                        mvn deploy:deploy-file \
+                            -DgroupId=com.company \
+                            -DartifactId=${SERVICE_NAME} \
+                            -Dversion=${VERSION}-${BUILD_NUMBER}${snapshot} \
+                            -Dpackaging=jar \
+                            -Dfile=target/${ARTIFACT_NAME} \
+                            -DrepositoryId=nexus \
+                            -Durl=${NEXUS_URL}/repository/maven-releases/
+                    """
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 8: DEPLOY TO QA
+        //=====================================================
+        stage('Deploy to QA') {
+            when {
+                allOf {
+                    branch 'qa'
+                    expression { params.DEPLOY_ACTION == 'deploy' }
+                }
+            }
+            steps {
+                echo "=== Deploying to QA ==="
+                script {
+                    deployToEnvironment('qa', env.QA_SERVER)
+                }
+            }
+            post {
+                success {
+                    echo "QA Deployment successful!"
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'good',
+                        message: "[SUCCESS] ${SERVICE_NAME} deployed to QA - Build #${BUILD_NUMBER}"
+                    )
+                }
+                failure {
+                    echo "QA Deployment failed!"
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'danger',
+                        message: "[FAILED] ${SERVICE_NAME} QA deployment failed - Build #${BUILD_NUMBER}"
+                    )
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 9: DEPLOY TO STAGING
+        //=====================================================
+        stage('Deploy to Staging') {
+            when {
+                allOf {
+                    branch 'staging'
+                    expression { params.DEPLOY_ACTION == 'deploy' }
+                }
+            }
+            steps {
+                echo "=== Deploying to Staging ==="
+                script {
+                    deployToEnvironment('staging', env.STAGING_SERVER)
+                }
+            }
+            post {
+                success {
+                    echo "Staging Deployment successful!"
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'good',
+                        message: "[SUCCESS] ${SERVICE_NAME} deployed to Staging - Build #${BUILD_NUMBER}"
+                    )
+                }
+                failure {
+                    echo "Staging Deployment failed!"
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'danger',
+                        message: "[FAILED] ${SERVICE_NAME} Staging deployment failed - Build #${BUILD_NUMBER}"
+                    )
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 10: PRODUCTION APPROVAL GATE
+        //=====================================================
+        stage('Production Approval') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression { params.DEPLOY_ACTION == 'deploy' }
+                }
+            }
+            steps {
+                echo "=== Awaiting Production Approval ==="
+                script {
+                    def approvalMessage = """
+                        |==========================================
+                        | PRODUCTION DEPLOYMENT APPROVAL REQUIRED
+                        |==========================================
+                        | Service: ${SERVICE_NAME}
+                        | Version: ${VERSION}
+                        | Build: #${BUILD_NUMBER}
+                        | Commit: ${GIT_COMMIT_SHORT}
+                        | Message: ${GIT_COMMIT_MSG}
+                        |==========================================
+                    """.stripMargin()
+                    
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'warning',
+                        message: "[APPROVAL REQUIRED] Production deployment pending approval for ${SERVICE_NAME} - Build #${BUILD_NUMBER}\n${BUILD_URL}input"
+                    )
+                    
+                    timeout(time: 24, unit: 'HOURS') {
+                        input(
+                            id: 'ProdApproval',
+                            message: approvalMessage,
+                            submitter: 'tech-lead,devops-admin,release-manager',
+                            submitterParameter: 'APPROVED_BY',
+                            parameters: [
+                                text(
+                                    name: 'RELEASE_NOTES',
+                                    defaultValue: '',
+                                    description: 'Release notes for this deployment'
+                                ),
+                                booleanParam(
+                                    name: 'CONFIRM_ROLLBACK_PLAN',
+                                    defaultValue: false,
+                                    description: 'I confirm rollback plan is ready'
+                                )
+                            ]
+                        )
+                    }
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 11: DEPLOY TO PRODUCTION (Blue/Green)
+        //=====================================================
+        stage('Deploy to Production') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression { params.DEPLOY_ACTION == 'deploy' }
+                }
+            }
+            steps {
+                echo "=== Deploying to Production (Blue/Green) ==="
+                script {
+                    blueGreenDeploy()
+                }
+            }
+            post {
+                success {
+                    echo "Production Deployment successful!"
+                    script {
+                        // Tag the release
+                        sh """
+                            git tag -a v${VERSION}-${BUILD_NUMBER} -m "Release v${VERSION}-${BUILD_NUMBER}"
+                            git push origin v${VERSION}-${BUILD_NUMBER}
+                        """
+                    }
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'good',
+                        message: "[DEPLOYED] ${SERVICE_NAME} deployed to Production - Build #${BUILD_NUMBER}"
+                    )
+                }
+                failure {
+                    echo "Production Deployment failed! Initiating rollback..."
+                    script {
+                        rollbackProduction()
+                    }
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'danger',
+                        message: "[FAILED] ${SERVICE_NAME} Production deployment failed - Build #${BUILD_NUMBER} - Rollback initiated"
+                    )
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 12: ROLLBACK (Manual Trigger)
+        //=====================================================
+        stage('Rollback') {
+            when {
+                expression { params.DEPLOY_ACTION == 'rollback' }
+            }
+            steps {
+                echo "=== Initiating Rollback ==="
+                script {
+                    def targetEnv = ''
+                    def targetServer = ''
+                    
+                    if (env.BRANCH_NAME == 'main') {
+                        targetEnv = 'prod'
+                        rollbackProduction()
+                    } else if (env.BRANCH_NAME == 'staging') {
+                        targetEnv = 'staging'
+                        targetServer = env.STAGING_SERVER
+                        rollbackSingleServer(targetEnv, targetServer)
+                    } else if (env.BRANCH_NAME == 'qa') {
+                        targetEnv = 'qa'
+                        targetServer = env.QA_SERVER
+                        rollbackSingleServer(targetEnv, targetServer)
+                    }
+                }
+            }
+            post {
+                success {
+                    slackSend(
+                        channel: '#deployments',
+                        color: 'warning',
+                        message: "[ROLLBACK] ${SERVICE_NAME} rolled back on ${env.BRANCH_NAME} - Build #${BUILD_NUMBER}"
+                    )
+                }
+            }
+        }
+        
+        //=====================================================
+        // STAGE 13: SMOKE TESTS
+        //=====================================================
+        stage('Smoke Tests') {
+            when {
+                anyOf {
+                    branch 'qa'
+                    branch 'staging'
+                    branch 'main'
+                }
+                expression { params.DEPLOY_ACTION == 'deploy' }
+            }
+            steps {
+                echo "=== Running Smoke Tests ==="
+                script {
+                    def targetServer = ''
+                    if (env.BRANCH_NAME == 'qa') {
+                        targetServer = env.QA_SERVER
+                    } else if (env.BRANCH_NAME == 'staging') {
+                        targetServer = env.STAGING_SERVER
+                    } else if (env.BRANCH_NAME == 'main') {
+                        targetServer = getCurrentActiveServer()
+                    }
+                    
+                    sh """
+                        ./scripts/smoke-test.sh ${targetServer} ${SERVICE_NAME}
+                    """
+                }
+            }
+        }
+    }
+    
+    //=====================================================
+    // POST ACTIONS
+    //=====================================================
+    post {
+        always {
+            cleanWs()
+        }
+        success {
+            echo "Pipeline completed successfully!"
+        }
+        failure {
+            echo "Pipeline failed!"
+            slackSend(
+                channel: '#alerts',
+                color: 'danger',
+                message: "[FAILED] Pipeline failed for ${SERVICE_NAME} - Branch: ${env.BRANCH_NAME} - Build #${BUILD_NUMBER}"
+            )
+        }
+    }
+}
+
+//=====================================================
+// HELPER FUNCTIONS
+//=====================================================
+
+/**
+ * Deploy to a single environment (QA/Staging)
+ */
+def deployToEnvironment(String environment, String server) {
+    echo "Deploying to ${environment} on ${server}"
+    
+    sshagent(credentials: ['gcp-ssh-key']) {
+        // Upload artifact
+        sh """
+            scp -o StrictHostKeyChecking=no \
+                target/${ARTIFACT_NAME} \
+                ${DEPLOY_USER}@${server}:/opt/${SERVICE_NAME}/releases/
+        """
+        
+        // Execute deployment script
+        sh """
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${server} \
+                "sudo /opt/${SERVICE_NAME}/scripts/deploy.sh ${ARTIFACT_NAME} ${environment}"
+        """
+        
+        // Wait for service to start
+        sleep(time: 30, unit: 'SECONDS')
+        
+        // Health check
+        def healthStatus = sh(
+            script: """
+                curl -sf http://${server}:8080/actuator/health || exit 1
+            """,
+            returnStatus: true
+        )
+        
+        if (healthStatus != 0) {
+            error "Health check failed for ${environment}"
+        }
+    }
+}
+
+/**
+ * Blue/Green deployment for Production
+ */
+def blueGreenDeploy() {
+    def activeServer = getCurrentActiveServer()
+    def inactiveServer = getInactiveServer()
+    
+    echo "Active Server: ${activeServer}"
+    echo "Deploying to Inactive Server: ${inactiveServer}"
+    
+    sshagent(credentials: ['gcp-ssh-key']) {
+        // Step 1: Deploy to inactive server
+        sh """
+            scp -o StrictHostKeyChecking=no \
+                target/${ARTIFACT_NAME} \
+                ${DEPLOY_USER}@${inactiveServer}:/opt/${SERVICE_NAME}/releases/
+        """
+        
+        sh """
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${inactiveServer} \
+                "sudo /opt/${SERVICE_NAME}/scripts/deploy.sh ${ARTIFACT_NAME} prod"
+        """
+        
+        // Step 2: Wait and verify health
+        sleep(time: 30, unit: 'SECONDS')
+        
+        def healthStatus = sh(
+            script: """
+                curl -sf http://${inactiveServer}:8080/actuator/health || exit 1
+            """,
+            returnStatus: true
+        )
+        
+        if (healthStatus != 0) {
+            error "Health check failed on inactive server"
+        }
+        
+        // Step 3: Switch traffic (update load balancer)
+        sh """
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${env.PROD_LB_SERVER} \
+                "sudo /opt/nginx/scripts/switch-backend.sh ${inactiveServer}"
+        """
+        
+        // Step 4: Update active server marker
+        writeFile(file: 'active-server.txt', text: inactiveServer)
+        
+        // Step 5: Keep old server running for quick rollback
+        echo "Previous active server ${activeServer} kept running for rollback"
+    }
+}
+
+/**
+ * Get current active production server
+ */
+def getCurrentActiveServer() {
+    def activeMarker = sh(
+        script: """
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${env.PROD_LB_SERVER} \
+                "cat /opt/nginx/active-backend.txt" || echo "${PROD_SERVER_BLUE}"
+        """,
+        returnStdout: true
+    ).trim()
+    return activeMarker
+}
+
+/**
+ * Get inactive production server
+ */
+def getInactiveServer() {
+    def activeServer = getCurrentActiveServer()
+    return (activeServer == env.PROD_SERVER_BLUE) ? env.PROD_SERVER_GREEN : env.PROD_SERVER_BLUE
+}
+
+/**
+ * Rollback production to previous active server
+ */
+def rollbackProduction() {
+    def currentActive = getCurrentActiveServer()
+    def previousActive = getInactiveServer()
+    
+    echo "Rolling back from ${currentActive} to ${previousActive}"
+    
+    sshagent(credentials: ['gcp-ssh-key']) {
+        // Verify previous server is healthy
+        def healthStatus = sh(
+            script: """
+                curl -sf http://${previousActive}:8080/actuator/health || exit 1
+            """,
+            returnStatus: true
+        )
+        
+        if (healthStatus != 0) {
+            error "Rollback target server is unhealthy!"
+        }
+        
+        // Switch traffic back
+        sh """
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${env.PROD_LB_SERVER} \
+                "sudo /opt/nginx/scripts/switch-backend.sh ${previousActive}"
+        """
+        
+        echo "Rollback completed - traffic now pointing to ${previousActive}"
+    }
+}
+
+/**
+ * Rollback single server (QA/Staging)
+ */
+def rollbackSingleServer(String environment, String server) {
+    def rollbackVersion = params.ROLLBACK_VERSION ?: 'previous'
+    
+    echo "Rolling back ${environment} to version: ${rollbackVersion}"
+    
+    sshagent(credentials: ['gcp-ssh-key']) {
+        sh """
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${server} \
+                "sudo /opt/${SERVICE_NAME}/scripts/rollback.sh ${rollbackVersion} ${environment}"
+        """
+        
+        sleep(time: 30, unit: 'SECONDS')
+        
+        def healthStatus = sh(
+            script: """
+                curl -sf http://${server}:8080/actuator/health || exit 1
+            """,
+            returnStatus: true
+        )
+        
+        if (healthStatus != 0) {
+            error "Rollback health check failed!"
+        }
+    }
+}

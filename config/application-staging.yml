@@ -1,0 +1,57 @@
+# ==============================================
+# sync-service - Staging Environment Configuration
+# ==============================================
+# Activated with: SPRING_PROFILES_ACTIVE=staging
+# ==============================================
+
+spring:
+  config:
+    activate:
+      on-profile: staging
+  
+  # MongoDB Configuration - Staging
+  data:
+    mongodb:
+      # URI loaded from environment variable or GCP Secret Manager
+      uri: ${MONGODB_URI:mongodb://localhost:27017/syncservice_staging}
+      database: syncservice_staging
+      auto-index-creation: false  # Disable in staging, manage via migrations
+
+# Server Configuration
+server:
+  port: 8080
+
+# Logging - Production-like settings
+logging:
+  level:
+    root: INFO
+    com.company.syncservice: INFO
+    org.springframework.data.mongodb: WARN
+  file:
+    name: ${LOG_PATH:/opt/sync-service/logs}/sync-service-staging.log
+    max-size: 100MB
+    max-history: 14
+
+# Actuator - Restricted access
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: when_authorized
+      show-components: when_authorized
+
+# Custom Application Properties
+app:
+  environment: staging
+  sync:
+    batch-size: 500
+    timeout-seconds: 60
+    retry-attempts: 3
+  
+  # Feature flags - Test production flags here
+  features:
+    new-sync-algorithm: true
+    detailed-logging: false
